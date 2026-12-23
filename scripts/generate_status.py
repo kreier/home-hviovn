@@ -1,0 +1,197 @@
+"""Generate /api/v1/status.json following the kreier/status-api schema v1."""
+
+import fnmatch
+import json
+import os
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def git_output(args: list[str]) -> str:
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def to_utc_iso(epoch_str: str) -> str:
+    return datetime.fromtimestamp(int(epoch_str), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def compute_top_languages(limit: int = 3) -> list[dict]:
+    ext_map = {
+        ".py": "Python", ".pyw": "Python", ".ipynb": "Jupyter Notebook",
+        ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".jsx": "JavaScript",
+        ".ts": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript", ".tsx": "TypeScript",
+        ".html": "HTML", ".htm": "HTML",
+        ".css": "CSS", ".scss": "SCSS", ".sass": "Sass", ".less": "Less",
+        ".c": "C", ".h": "C", ".cu": "CUDA", ".cuh": "CUDA",
+        ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++",
+        ".ino": "Arduino",
+        ".java": "Java", ".kt": "Kotlin", ".swift": "Swift", ".go": "Go", ".rs": "Rust",
+        ".zig": "Zig", ".mojo": "Mojo", ".🔥": "Mojo",
+        ".rb": "Ruby", ".php": "PHP", ".cs": "C#", ".m": "Objective-C",
+        ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell", ".ps1": "PowerShell",
+        ".bat": "Batch", ".cmd": "Batch",
+        ".sql": "SQL", ".r": "R", ".jl": "Julia", ".lua": "Lua", ".dart": "Dart",
+        ".vue": "Vue", ".svelte": "Svelte", ".astro": "Astro",
+        ".makefile": "Makefile", ".mk": "Makefile", ".cmake": "CMake", ".tex": "TeX",
+        ".asm": "Assembly", ".s": "Assembly", ".v": "Verilog", ".sv": "SystemVerilog",
+    }
+    skip_names = {
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "gemfile.lock",
+        "p5.js", "p5.sound.js", "ml5.js", "three.js", "d3.js", "chart.js",
+    }
+    skip_dir_parts = ("vendor", "vendored", "third_party", "third-party", "node_modules", "bower_components", "external")
+    skip_suffixes = (".min.js", ".min.css", ".bundle.js", ".bundle.css", "-bundle.js", "-bundle-core.js")
+    skip_prefixes = ("swagger-ui", "jquery", "bootstrap", "plotly", "katex", "mathjax")
+
+    ignore_globs: list[str] = []
+    ga = Path(".gitattributes")
+    if ga.is_file():
+        for line in ga.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            pat, attrs = parts[0], parts[1:]
+            if any(
+                a in ("linguist-vendored", "linguist-vendored=true", "linguist-generated", "linguist-generated=true")
+                for a in attrs
+            ):
+                ignore_globs.append(pat)
+
+    totals: dict[str, dict[str, int]] = {}
+    grand_bytes = 0
+    try:
+        tracked = subprocess.check_output(["git", "ls-files", "-z"], stderr=subprocess.DEVNULL).split(b"\x00")
+    except Exception:
+        return []
+
+    for raw in tracked:
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="ignore")
+        rel_low = rel.lower()
+        if ".obsidian/plugins/" in rel_low:
+            continue
+        p = Path(rel)
+        if any(part.lower() in skip_dir_parts for part in p.parts[:-1]):
+            continue
+        name_low = p.name.lower()
+        if name_low in skip_names or name_low.endswith(skip_suffixes) or name_low.startswith(skip_prefixes):
+            continue
+        if ignore_globs and any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(p.name, g) for g in ignore_globs):
+            continue
+        ext = p.suffix.lower()
+        lang = ext_map.get(ext) or (
+            "Makefile" if name_low == "makefile" else "Dockerfile" if name_low == "dockerfile" else None
+        )
+        if not lang or not p.is_file():
+            continue
+        try:
+            data = p.read_bytes()
+        except Exception:
+            continue
+        bsize = len(data)
+        if bsize == 0 or b"\x00" in data[:2048]:
+            continue
+        loc = sum(1 for ln in data.splitlines() if ln.strip())
+        if ext in (".js", ".mjs", ".cjs", ".css", ".html", ".htm") and bsize > 10240 and (bsize / max(1, loc)) > 500:
+            continue
+        entry = totals.setdefault(lang, {"loc": 0, "bytes": 0})
+        entry["loc"] += loc
+        entry["bytes"] += bsize
+        grand_bytes += bsize
+
+    if grand_bytes == 0:
+        return []
+
+    ranked = sorted(totals.items(), key=lambda kv: (-kv[1]["bytes"], -kv[1]["loc"], kv[0]))[:limit]
+    return [
+        {
+            "name": lang,
+            "loc": vals["loc"],
+            "bytes": vals["bytes"],
+            "kb": round(vals["bytes"] / 1024, 1),
+            "percent": round((vals["bytes"] / grand_bytes) * 100, 1),
+        }
+        for lang, vals in ranked
+    ]
+
+
+def main() -> None:
+    site_dir = Path(os.environ.get("SITE_DIR", "docs/.vitepress/dist"))
+    site_dir.mkdir(parents=True, exist_ok=True)
+
+    image_exts = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"}
+    total_size = 0
+    file_count = 0
+    html_count = 0
+    image_count = 0
+    largest_file_bytes = 0
+    for p in site_dir.rglob("*"):
+        if p.is_file():
+            file_count += 1
+            size = p.stat().st_size
+            total_size += size
+            if size > largest_file_bytes:
+                largest_file_bytes = size
+            ext = p.suffix.lower()
+            if ext == ".html":
+                html_count += 1
+            elif ext in image_exts:
+                image_count += 1
+
+    first_commit_epoch = git_output(["log", "--reverse", "--format=%ct", "HEAD"]).splitlines()[0]
+    last_commit_epoch = git_output(["log", "-1", "--format=%ct", "HEAD"])
+    commit_count = int(git_output(["rev-list", "--count", "HEAD"]))
+
+    tag_res = subprocess.run(
+        ["git", "describe", "--tags", "--abbrev=0"],
+        capture_output=True,
+        text=True,
+    )
+    version = tag_res.stdout.strip() if tag_res.returncode == 0 and tag_res.stdout.strip() else None
+
+    full_repo = os.environ.get("FULL_REPO", "kreier/home-hviovn")
+    repo_name = os.environ.get("REPO_NAME", full_repo.split("/")[-1])
+    ref_name = os.environ.get("REF_NAME") or git_output(["rev-parse", "--abbrev-ref", "HEAD"])
+    commit_sha = os.environ.get("COMMIT_SHA") or git_output(["rev-parse", "HEAD"])
+    run_id_raw = os.environ.get("RUN_ID", "")
+    run_id = int(run_id_raw) if run_id_raw.isdigit() else None
+
+    payload = {
+        "schema_version": 1,
+        "project": repo_name,
+        "status": "ok",
+        "build_type": "vitepress",
+        "branch": ref_name,
+        "source_path": "docs",
+        "repo_url": f"https://github.com/{full_repo}",
+        "run_id": run_id,
+        "run_url": f"https://github.com/{full_repo}/actions/runs/{run_id}" if run_id is not None else None,
+        "created_at": to_utc_iso(first_commit_epoch),
+        "last_commit": to_utc_iso(last_commit_epoch),
+        "last_built": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "commit_sha": commit_sha,
+        "commit_count": commit_count,
+        "version": version,
+        "languages": compute_top_languages(3),
+        "stats": {
+            "total_size_bytes": total_size,
+            "file_count": file_count,
+            "html_count": html_count,
+            "image_count": image_count,
+            "largest_file_bytes": largest_file_bytes,
+        },
+    }
+
+    out_file = site_dir / "api" / "v1" / "status.json"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote {out_file}")
+
+
+if __name__ == "__main__":
+    main()
