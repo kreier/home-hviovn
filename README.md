@@ -1,5 +1,7 @@
 # home-hviovn
 
+![GitHub License](https://img.shields.io/github/license/kreier/home-hviovn)
+
 Documentation repository for [hv.io.vn](https://hv.io.vn) and the projects under [github.com/hviovn](https://github.com/hviovn), built with **VitePress** (powered by **Vite**).
 
 ## Quick Start
